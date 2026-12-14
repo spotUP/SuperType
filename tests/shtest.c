@@ -35,6 +35,14 @@ int main(void)
         /* the last glyph is still in flight half way through the run */
         assert(shAt(-480, 600, end / 2, n - 1) != 600);
     }
+    /* SHATTER out on a laced 640x400 window: pieces still on screen at frame 64 (the old cap) came back with
+       shIn; every piece, even the top row thrown fully up, must fall out before the SH_OUT cap */
+    {
+        WORD H, a, w = -768 - 384 - 511;   /* the top row's launch speed with full jitter */
+        for (a = 1; a <= 2; a++)
+            for (H = 100; H <= 1024; H += 4) assert(shGone(0, (WORD)(w * a), H, a) <= SH_OUT);
+        assert(shGone(0, -1408, 400, 1) > 64);   /* the top row, mean jitter, unscaled on 400 lines: past the old cap */
+    }
     printf("shtest: ok, %ld glyphs land exactly once on their cell by the last frame\n", checks);
     return 0;
 }

@@ -8,7 +8,7 @@ SuperType: supertype.o dotmatrix.o picture.o follower.o rowfall.o overlay.o spri
 	@grep -q "0x00000000 _entry:" $@.map || { echo "SuperType: entry() is not the first function"; rm -f $@ $@.map; exit 1; }
 	@rm -f $@.map
 
-supertype.o: supertype.c dotmatrix.h rowfall.h picture.h follower.h sprites.h rasterbars.h copperletters.h eat.h cracktro.h reveal.h border.h vbcount.h fxstep.h
+supertype.o: supertype.c dotmatrix.h rowfall.h picture.h follower.h sprites.h rasterbars.h copperletters.h eat.h cracktro.h reveal.h border.h vbcount.h fxstep.h rbband.h rtgpaint.h
 	vc +$(CFG) -I$(NDK) -I$(VTCON)/handler -cpu=68000 -O2 -size -c99 -warn=-1 -dontwarn=79,163,166,167,168,170,306,307,81 -c -o $@ supertype.c
 
 dotmatrix.o: dotmatrix.c dotmatrix.h rowfall.h barrel.h shatter.h vector.h reveal.h overlay.h ovgeo.h vbcount.h
@@ -52,6 +52,10 @@ cracktro.o: cracktro.c cracktro.h rasterbars.h vbcount.h
 cttest:
 	cc -DCT_HOST -DRB_HOST -Wall -o tests/cttest tests/cttest.c && ./tests/cttest tests/ovtest
 
+# host self-check of the RTG rainbow's wheel walk and ink test
+rtgtest:
+	cc -Wall -o tests/rtgtest tests/rtgtest.c && ./tests/rtgtest
+
 # host self-check of the bar paths and shades
 rbtest:
 	cc -DRB_HOST -Wall -o tests/rbtest tests/rbtest.c && ./tests/rbtest
@@ -86,6 +90,9 @@ ovtest:
 fxtest:
 	cc -Wall -o tests/fxtest tests/fxtest.c && ./tests/fxtest
 
+rbbandtest:
+	cc -Wall -o tests/rbbandtest tests/rbbandtest.c && ./tests/rbbandtest
+
 rftest:
 	cc -DRF_HOST -Wall -o tests/rftest tests/rftest.c && ./tests/rftest
 
@@ -116,7 +123,7 @@ revealtest:
 	cc -Wall -o tests/revealtest tests/revealtest.c && ./tests/revealtest
 
 clean:
-	rm -f supertype.o dotmatrix.o picture.o follower.o rowfall.o overlay.o sprites.o rasterbars.o laser.o copperletters.o eat.o barrel.o wobble.o melt.o shatter.o vector.o cracktro.o reveal.o piccopper.o vtasm.o SuperType tests/revealtest tests/brtest tests/vttest tests/vtasmtest tests/rbtest tests/dmtest tests/rftest tests/pictest tests/foltest tests/sctest tests/cltest tests/eattest tests/wbtest tests/mttest tests/shtest tests/cttest tests/bdtest tests/srtest tests/pcptest tests/fxtest
+	rm -f supertype.o dotmatrix.o picture.o follower.o rowfall.o overlay.o sprites.o rasterbars.o laser.o copperletters.o eat.o barrel.o wobble.o melt.o shatter.o vector.o cracktro.o reveal.o piccopper.o vtasm.o SuperType tests/revealtest tests/brtest tests/vttest tests/vtasmtest tests/rbtest tests/rtgtest tests/dmtest tests/rftest tests/pictest tests/foltest tests/sctest tests/cltest tests/eattest tests/wbtest tests/mttest tests/shtest tests/cttest tests/bdtest tests/srtest tests/pcptest tests/fxtest tests/rbbandtest
 
 sctest:
 	cc -DSC_HOST -Wall -o tests/sctest tests/sctest.c && ./tests/sctest

@@ -70,10 +70,10 @@ void brRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WO
     WORD T = win->TopEdge + cu->cu_YROrigin - scr->ViewPort.RasInfo->RyOffset, y0 = r0 * ys, yEnd = y0 + R * ys;
     WORD wl = win->LeftEdge, wt = win->TopEdge, sw = scr->Width, rs = y0 > BR_R ? y0 - BR_R : 0;
     WORD i, n, f, y, s, l, edge;
-    UWORD hi = clMix12(fg, 0xfff, 8), c, cur;   /* crest: a quarter toward white, half read as white rows */
+    UWORD hi = clMix12(fg, 0xfff, 8), cur;   /* crest: a quarter toward white, half read as white rows */
     UBYTE ch;
 
-    if (yEnd - y0 > 1024 || !ovStart(&scr->ViewPort, scr->RastPort.BitMap, T, T + yEnd)) { land(); return; }
+    if (yEnd - y0 > 1024 || !ovStartRows(&scr->ViewPort, scr->RastPort.BitMap, T, T + yEnd, OV_SOFT)) { land(); return; }
     n = 1 << ovDepth;
     if (lp < 0 || lp >= n) lp = 0;
     InitBitMap(&obm, 1, (WORD)(ovBpr << 3), (WORD)(yEnd + 1));
@@ -90,23 +90,35 @@ void brRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WO
         Text(&rp, (STRPTR)&ch, 1);
     }
     WaitBlit();
+    /* one list, poked in place each frame (W245): per line from rs a plane pointer pair and colour n + lp, every line */
+    if (!ovSlots((WORD)(yEnd - rs + 1), 3) || !(u = AllocMem(sizeof(*u), MEMF_PUBLIC | MEMF_CLEAR))) {
+        land(); ovStop(); return;
+    }
+    UCopperListInit(u, (WORD)(OV_HT + 7 + 2 * n + 4 * (yEnd - rs + 1)));
+    ovHead(u);
+    for (i = 0; i < n; i++) ovMove(u, 0x180 + 2 * (n + i), fg);
+    for (y = rs; y <= yEnd; y++) {   /* rows above rs show themselves: the plane runs on from row 0 */
+        ULONG p = (ULONG)ovBuf + ovOffx + (LONG)yEnd * ovBpr;
+        if (y) ovWait(u, ovTop + y);
+        ovMove(u, 0xe0 + 4 * ovDepth, (UWORD)(p >> 16)); ovSlot(u, y - rs, 0);   /* at line start, before the fetch */
+        ovMove(u, 0xe2 + 4 * ovDepth, (UWORD)p); ovSlot(u, y - rs, 1);
+        ovMove(u, 0x180 + 2 * (n + lp), fg); ovSlot(u, y - rs, 2);
+    }
+    ovTail(u);
+    CEND(u);
+    ovInstall(u);
     fxSync();
     for (f = 0; f <= BR_END; f = fxNext(f, 1, BR_END)) {
         edge = brEdge(y0, yEnd, f);
-        if (!(u = AllocMem(sizeof(*u), MEMF_PUBLIC | MEMF_CLEAR))) break;
-        UCopperListInit(u, (WORD)(OV_HT + 7 + 2 * n + 4 * (yEnd - rs + 1)));
-        ovHead(u);
-        for (i = 0; i < n; i++) ovMove(u, 0x180 + 2 * (n + i), fg);
         cur = fg;
-        for (y = rs; y <= yEnd; y++) {   /* rows above rs show themselves: the plane runs on from row 0 */
+        for (y = rs; y <= yEnd; y++) {
+            ULONG p;
             s = y < yEnd ? brSrc(y, y0, yEnd, edge, &l) : -1;
-            if (y) ovWait(u, ovTop + y);
-            ovPoint(u, s < 0 ? yEnd : s);   /* at line start, before the line's fetch */
-            if (s >= 0 && (c = l < 0 ? fg : clMix12(hi, bg, l)) != cur) ovMove(u, 0x180 + 2 * (n + lp), cur = c);
+            p = (ULONG)ovBuf + ovOffx + (LONG)(s < 0 ? yEnd : s) * ovBpr;
+            if (s >= 0) cur = l < 0 ? fg : clMix12(hi, bg, l);
+            ovPoke(y - rs, 0, (UWORD)(p >> 16)); ovPoke(y - rs, 1, (UWORD)p); ovPoke(y - rs, 2, cur);
         }
-        ovTail(u);
-        CEND(u);
-        ovInstall(u);
+        ovShow();
         if (wait(1) || win->LeftEdge != wl || win->TopEdge != wt) break;
     }
     land();   /* the real text, where the drawn one is */

@@ -51,6 +51,7 @@
 #include "overlay.h"
 #include "vbcount.h"
 #endif
+#include "waitrow.h"
 
 #define MAXROWS 64
 #define STEP 8    /* cells the head moves per frame at SPEED 100 (was 4: owner asked for faster) */
@@ -282,7 +283,7 @@ static void mask(WORD r, WORD hc, WORD dir)
         CMOVE(u, *(UWORD *)0xdff106, (UWORD)bc3);
         for (y = y0; y <= bot; y += 1 + lace) {
             n = y < y0 + ry ? maskZones(h, v, dir, L, R, a, b, bc4) : maskZones(h, v, 0, L, R, L, L, bc4);
-            for (k = 0; k < n; k++) { CWAIT(u, y >> lace, h[k]); CMOVE(u, *(UWORD *)0xdff10c, v[k]); }
+            for (k = 0; k < n; k++) { CWAIT(u, waitRow(y, lace), h[k]); CMOVE(u, *(UWORD *)0xdff10c, v[k]); }
         }
         CEND(u);
         setList(u);
@@ -295,14 +296,14 @@ static void mask(WORD r, WORD hc, WORD dir)
     WORD wl = (WORD)(255 - GfxBase->ActiView->DyOffset - win->WScreen->ViewPort.DyOffset);
 #define MW(h) ((y >> lace) == wl && (h) > 0xd8 ? 0xd8 : (h))
     for (y = y0; y < y0 + ry && y <= bot; y += 1 + lace) {   /* one copper line per beam line: a laced pair shares one */
-        CWAIT(u, y >> lace, MW(Lw)); cset(u, reg, dir > 0 ? stock : bg);
-        CWAIT(u, y >> lace, MW(a - ha)); CMOVE(u, *(UWORD *)(0xdff000 + reg), INKRGB);
-        CWAIT(u, y >> lace, MW(b - hb)); cset(u, reg, dir > 0 ? bg : stock);
-        CWAIT(u, y >> lace, MW(R)); cset(u, reg, stock);
+        CWAIT(u, waitRow(y, lace), MW(Lw)); cset(u, reg, dir > 0 ? stock : bg);
+        CWAIT(u, waitRow(y, lace), MW(a - ha)); CMOVE(u, *(UWORD *)(0xdff000 + reg), INKRGB);
+        CWAIT(u, waitRow(y, lace), MW(b - hb)); cset(u, reg, dir > 0 ? bg : stock);
+        CWAIT(u, waitRow(y, lace), MW(R)); cset(u, reg, stock);
     }
     for (; y <= bot; y += 1 + lace) {
-        CWAIT(u, y >> lace, MW(Lw)); cset(u, reg, bg);
-        CWAIT(u, y >> lace, MW(R)); cset(u, reg, stock);
+        CWAIT(u, waitRow(y, lace), MW(Lw)); cset(u, reg, bg);
+        CWAIT(u, waitRow(y, lace), MW(R)); cset(u, reg, stock);
     }
 #undef MW
     CEND(u);
@@ -330,19 +331,39 @@ static void inner(WORD *x0, WORD *x1)
 static void beam(WORD y0, WORD y1, WORD b4)
 {
     struct UCopList *u;
-    UWORD *reg = (UWORD *)(0xdff180 + 2 * pen), *breg = (UWORD *)(0xdff180 + 2 * bpen), bc, tc;
+    UWORD *reg = (UWORD *)(0xdff180 + 2 * (pen & 31)), *breg = (UWORD *)(0xdff180 + 2 * (bpen & 31)), bc, tc;
+    UWORD c3 = (UWORD)(bc3 & ~0xe200), bk = pen > 31 || bpen > 31;   /* bk: a pen past 31 (SCANNER on AGA, chipPens) */
     WORD L, R, y, k, x0, x1, lead = GfxBase->LibNode.lib_Version < 36 ? LEAD13 : LEAD;
     /* bounded by the interior, not the text columns (the columns end up to a glyph short of the right border); a wait
        resolves 4 lores px, so each side rounds inward: a gap of 0..3 lores px, never the band on the border */
     inner(&x0, &x1);
     L = beamH(diw, (x0 + (1 << hs) - 1) >> hs, lead, 1); R = beamH(diw, (x1 + 1) >> hs, lead, 0);
     if (!(u = AllocMem(sizeof(*u), MEMF_PUBLIC | MEMF_CLEAR))) return;
-    UCopperListInit(u, 6 * (y1 - y0) + 4);
-    for (y = y0; y < y1; y += 1 + lace) {   /* one copper line per beam line, d in beam lines */
-        if (!(k = beamLine((WORD)((b4 - 4 * y) >> (2 + lace)), bg, stock, &bc, &tc))) continue;
-        CWAIT(u, y >> lace, L); CMOVE(u, *reg, tc); if (k > 1) CMOVE(u, *breg, bc);
-        CWAIT(u, y >> lace, R); CMOVE(u, *reg, stock); if (k > 1) CMOVE(u, *breg, bg);
+    UCopperListInit(u, 6 * (y1 - y0) + 10);
+    /* a pen past 31: BPLCON3 bank bits pick its register group of 32. They steer writes only, never the display; the
+       system's value goes back after the last line */
+#define BANK(p) CMOVE(u, *(UWORD *)0xdff106, (UWORD)(c3 | bankBits(p)))
+#define SIDE(h, t, b) do { CWAIT(u, waitRow(y, lace), h); CMOVE(u, *reg, t); if (k > 1) CMOVE(u, *breg, b); } while (0)
+    /* pens past 31 mean 6 to 8 planes, whose fetch takes the copper's slots inside the display: the left wait woke
+       up to 37 lores px late (owner laced 640x512x8: band cut off on the left, column 0 of the hidden rows showed).
+       Such pens are vtcon's own, so their colours change for the whole line, at its start, before the fetch.
+       shortcut: another window drawn in the same two pens gets the band too, bound it by a plane then */
+    if (bk) {
+        for (y = y0; y < y1; y += 1 + lace) {
+            bc = bg;
+            if (!beamLine((WORD)((b4 - 4 * y) >> (2 + lace)), bg, stock, &bc, &tc)) continue;   /* untouched lines lie above the touched ones only */
+            CWAIT(u, waitRow(y, lace), 0); BANK(pen); CMOVE(u, *reg, tc); BANK(bpen); CMOVE(u, *breg, bc);
+        }
+        CWAIT(u, waitRow(y, lace), 0); BANK(pen); CMOVE(u, *reg, stock); BANK(bpen); CMOVE(u, *breg, bg);
+        CMOVE(u, *(UWORD *)0xdff106, (UWORD)bc3);
     }
+    else for (y = y0; y < y1; y += 1 + lace) {   /* one copper line per beam line, d in beam lines */
+        if (!(k = beamLine((WORD)((b4 - 4 * y) >> (2 + lace)), bg, stock, &bc, &tc))) continue;
+        SIDE(L, tc, bc);
+        SIDE(R, stock, bg);
+    }
+#undef SIDE
+#undef BANK
     CEND(u);
     setList(u);
 }
@@ -464,7 +485,7 @@ WORD dmStart(struct ConUnit *u, BPTR o, WORD (*w)(WORD), WORD mode, WORD tp)
     /* the pens the console really draws with, measured before the clear (supertype.c prePen, tp): vtcon keeps
        cu_FgPen/cu_BgPen at 1/0 while it draws in pens of its own, so BARRELROLL, WOBBLE and VECTOR drew the
        overlay in pen 1's near-black (W236, AGA rig 33). Nothing measured (tp < 1, ROM console): the unit's pens */
-    if (tp > 0 && tp < 32 && rfPaper >= 0 && rfPaper < 32 && tp != rfPaper) { pen = tp; bpen = rfPaper; }
+    if (tp > 0 && rfPaper >= 0 && tp != rfPaper && ((tp < 32 && rfPaper < 32) || scr->RastPort.BitMap->Depth > 4)) { pen = tp; bpen = rfPaper; }
     /* REVEAL writes glyphs through the console only: any pen, any screen (its chipset styles ask chip) */
     if (mode != 7 && !chip) return 0;
     if (!pos && !(pos = AllocMem(3L * PAGE, MEMF_PUBLIC))) return 0;   /* the text then types plainly */
@@ -492,7 +513,7 @@ static void plainPage(void)
     layReset();
 }
 static void landPage(void) { say((const char *)page, len); }
-static void clearWin(void) { say("\f", 1); }
+static void clearWin(void) { say(ST_CLS, sizeof(ST_CLS) - 1); }
 
 /* chipset REVEAL (reveal.h RV_CHIP): the copper list for frame f of copper style k over the page's H beam lines from
    screen line y0, the shown text at fade level a (0..256 as rvChip's t, 0 hides; FADE is its own fade); k < 0 gives
@@ -655,9 +676,14 @@ static void chipPens(void)
         say("\b \b", 3);
         WaitTOF();   /* wiped before the blitter styles save the empty rows */
     }
-    if (p < 0 || p > 31 || rfPaper < 0 || rfPaper > 31) return;
+    /* SCANNER on AGA takes pens past 31 too: vtcon draws an 8-plane screen in pens of its own high up (text 223), so
+       kept at 1/0 the beam coloured registers no pixel used and the page showed as plain typing (owner laced 640x512x8).
+       beam() selects the BPLCON3 bank for them; PRINTER and REVEAL write only registers 0..31, so they keep the limit */
+    i = fall == 2 && GfxBase->LibNode.lib_Version >= 39 && (GfxBase->ChipRevBits0 & GFXF_AA_ALICE) ? 255 : 31;
+    if (p < 0 || p > i || rfPaper < 0 || rfPaper > i) return;
     pen = p; bpen = rfPaper;
     penColours();
+    if (pen > 31 || bpen > 31) bc3 = bplcon3(vp);
 }
 
 /* chipset REVEAL style k for the page of R rows at console row r0. The copper hides the page's lines, the page

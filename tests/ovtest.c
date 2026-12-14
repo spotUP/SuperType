@@ -62,6 +62,20 @@ int main(void)
             assert(!ovRunFind(l, n / 2, b, k) && !ovRunFind(l, k - 1, b, k));
         }
     }
+    {   /* soft overlay colour leak (depth 8): the XOR must be one plane and land on free pens only */
+        UBYTE used[256]; WORD q, k;
+        for (q = 0; q < 256; q++) used[q] = q < 20 || q >= 216;        /* a Workbench-like palette: both ends in use */
+        k = ovTwinBit(used, 256, 16);
+        assert(k >= 0 && !used[16 ^ (1 << k)]);
+        for (q = 0; q < 256; q++) assert(!used[q] || !used[q ^ (1 << k)]);   /* no in-use pen turns into another in-use pen */
+        used[16 ^ (1 << k)] = 1;                                       /* paper's twin taken: another plane, still free */
+        assert(ovTwinBit(used, 256, 16) != k && ovTwinBit(used, 256, 16) >= 0);
+        for (q = 0; q < 256; q++) used[q] = 1;                         /* a full palette: no twin, the nearest pen stays */
+        assert(ovTwinBit(used, 256, 16) < 0);
+        used[0] = 1; used[1] = 0;                                      /* depth 1 */
+        assert(ovTwinBit(used, 2, 0) == 0 && ovTwinBit(used, 2, 1) < 0);
+        printf("ovtest: soft overlay twin plane keeps every in-use pen off other in-use pens: ok\n");
+    }
     printf("ovtest: plane flip finds and rewrites only the band's moves: ok\n");
     printf("ovtest: 24-bit split ok; AGA band shows pens exact ok; depth-4 hires Workbench gets the overlay on AGA 2x/4x fetch, refused on 1x: ok\n");
     return 0;

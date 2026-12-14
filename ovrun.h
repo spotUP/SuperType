@@ -29,3 +29,17 @@ static UWORD *ovRunFind(UWORD *w, LONG max, const UWORD *run, WORD k)
     for (; max >= k && w[0] != 0xffff; max--, w += 2) if (ovRunAt(w, run, k)) return w;
     return NULL;
 }
+
+/* soft overlay twin pens (overlay.c softStart): the plane bit k where paper's twin pp ^ (1 << k) is free and the
+   fewest in-use pens have an in-use twin (those would show another pen's colour under the overlay); -1 when
+   paper's twin is in use for every k. used[q]: pen q is in use, n pens. */
+static WORD ovTwinBit(const UBYTE *used, WORD n, WORD pp)
+{
+    WORD k, q, c, best = -1, bc = 0x7fff;
+    for (k = 0; (1 << k) < n; k++) {
+        if (used[pp ^ (1 << k)]) continue;
+        for (c = q = 0; q < n; q++) if (used[q] && used[q ^ (1 << k)]) c++;
+        if (c < bc) { bc = c; best = k; }
+    }
+    return best;
+}

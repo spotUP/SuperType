@@ -13,6 +13,17 @@ extern WORD ovBpr, ovTop, ovRows, ovDepth;   /* ovDepth: the screen depth; the b
    column mask), so interlace is fine: both fields share one plane pointer and read the same rows */
 WORD ovStartRows(struct ViewPort *vp, struct BitMap *bm, WORD top, WORD bot, WORD same);
 #define ovStart(vp, bm, top, bot) ovStartRows(vp, bm, top, bot, 0)
+/* ovStartRows flags: OV_SAME every band row alike (interlace allowed); OV_SOFT where no hardware plane fits (8 planes,
+   BPU3, interlace) a soft overlay instead: the band XORed into the screen bitmap in the nearest pen (overlay.c) */
+#define OV_SAME 1
+#define OV_SOFT 2
+
+#include "waitrow.h"   /* waitRow: the CWAIT line for a screen row */
+/* What the console was written is on screen. vtcon paints at its next frame, not in the write, and the soft overlay
+   reads and XORs the screen's pixels; a wait-for-char packet is vtcon's barrier (console.device paints in the write). */
+void ovSync(void);
+void ovOff(void);   /* soft overlay: take the shown image off the screen, before the console types (ovStop leaves the last frame; the console repaints only the cells it changes); else nothing */
+void ovResync(void);   /* soft overlay: the screen under the band was cleared, draw the shown image again; else nothing */
 /* 24-bit 0xRRGGBB <-> 12-bit 0xRGB: the high nibbles (a LOCT=0 write, which sets both nibbles), the low nibbles
    (the LOCT=1 write), and a 12-bit colour as 24 bits (x is xx) */
 static UWORD ovHi(ULONG c) { return (UWORD)(((c >> 12) & 0xf00) | ((c >> 8) & 0xf0) | ((c >> 4) & 0xf)); }
@@ -47,6 +58,14 @@ void ovTail(struct UCopList *u);
    to pen's exact 24 bits (ovLo24); else none. Count 3 per call in the list size */
 void ovPenLo(struct UCopList *u, UWORD reg, UWORD v, WORD pen);
 void ovInstall(struct UCopList *u);
+/* in-place frames (W245): ovSlots(rows, k) before the build, ovSlot(u, r, j) after move j of band line r (k moves
+   per line, same order every line, none of those registers in the header), ovInstall; then per frame ovPoke(r, j, v)
+   for the values that change and ovShow() once. ovStop frees them. 0 = no memory */
+#define OV_SLOTK 4
+WORD ovSlots(WORD rows, WORD k);
+void ovSlot(struct UCopList *u, WORD r, WORD j);
+void ovPoke(WORD r, WORD j, UWORD v);
+void ovShow(void);
 void ovStop(void);          /* idempotent: list off, screen restored, planes freed */
 
 /* Double buffer (SHATTER, VECTOR: a plane cleared and redrawn each step must never be the one on display, W237).

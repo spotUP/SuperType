@@ -25,9 +25,12 @@
 #include <proto/exec.h>
 #include <proto/graphics.h>
 #include <proto/intuition.h>
+#include <proto/dos.h>
 #define OVGEO_HW
 #include "overlay.h"
 #include "ovrun.h"
+
+extern WORD rfPaper;   /* rowfall.c: the paper pen measured, the soft overlay XORs against it */
 
 UBYTE *ovBuf;
 WORD ovBpr, ovTop, ovRows, ovDepth;
@@ -46,22 +49,181 @@ static UBYTE *alt;   /* ovDouble: the other plane (ovBuf is the hidden one) */
 static struct CopIns *runIns;
 static UWORD run[2 * OV_RUN], *runHw, *hwAt;
 static WORD runN;
+/* ovSlots: per band line k moves of the installed list whose values change each frame (W245) */
+struct OvSlot { struct CopIns *ins; UWORD *w; };
+static struct OvSlot *sl;
+static LONG slN;
+static WORD slRows, slK, slMiss;
+static UWORD slReg[OV_SLOTK], *slHw;
 static WORD spr;   /* 1 = the sprites moved to colours 32..47 in the band (AGA, depth 4, sprite bank 16) */
+/* soft overlay (W237): no plane to add (8 planes, BPU3, interlace), so each frame the change of the band image is
+   XORed into the screen bitmap in the screen pen nearest the overlay colour: sS the image shown, sD the change,
+   sN the image composed from ovSlots pointer moves. depth/ovDepth are 0 so callers' copper loops stay small; their
+   lists are kept for the slot values and never installed.
+   shortcut: one colour per frame (the middle row's colour slot), no per-row fades and no paper glow (MELT heat);
+   a pen per row if an owner asks for the fades back.
+   shortcut: the XOR shows overlay pixels over text as a mixed pen, not the overlay colour (the text is cleared under
+   every caller's band except the first frame of SHATTER and MELT).
+   Twin pens (V39 screens with free pens, ovTwinBit): the XOR is plane sk alone, so a frame is one blit (no pens of
+   a half-done plane set on show) and pen q turns into q ^ (1 << sk). Those twins are free pens held for the run
+   and set to the exact overlay colour, so the overlay shows that colour over paper and text alike. Without them
+   the nearest pen stays: its colour is whatever the palette holds, and the planes change one blit at a time.
+   shortcut: a SetRGB32 per held twin per colour change; one LoadRGB32 table if a slow CPU drops frames in WOBBLE. */
+static WORD soft, sdep, spen, sy, sk = -1, spp;
+static ULONG srgb;
+static UBYTE sUsed[256], sTwin[256];
+static UBYTE *sS, *sD, *sN;
+static struct BitMap *sbm;
+
+/* the twins keep their last colour: free pens again, a new owner sets its own */
+static void softUntwin(void)
+{
+    WORD i;
+    for (i = 0; sk >= 0 && i < (1 << sdep); i++) if (sTwin[i]) ReleasePen(vp->ColorMap, i ^ (1 << sk));
+    sk = -1;
+}
+
+static void softFree(void)
+{
+    if (sS) FreeMem(sS, size);
+    if (sD) FreeMem(sD, size);
+    if (sN) FreeMem(sN, size);
+    sS = sD = sN = NULL;
+    softUntwin();
+    soft = 0;
+}
+
+void ovSync(void) { BPTR o = Output(); if (o) WaitForChar(o, 0); }
+
+static WORD softStart(struct BitMap *bm, WORD t, WORD b)
+{
+    struct RasInfo *ri = vp->RasInfo;
+    LONG y = (LONG)t + (ri ? ri->RyOffset : 0), rows = b - t + 1;
+    WORD wb = bm->BytesPerRow;
+    if (GfxBase->LibNode.lib_Version >= 39) wb = (WORD)(((GetBitMapAttr(bm, BMA_WIDTH) + 15) >> 4) << 1);   /* interleaved: one plane */
+    if (y + rows > bm->Rows) rows = bm->Rows - y;
+    if (y < 0 || rows < 1) return 0;
+    lace = 0; depth = ovDepth = 0; aga = spr = 0; back[0] = 0;
+    sdep = bm->Depth > 8 ? 8 : bm->Depth; sbm = bm; sy = (WORD)y;
+    ovBpr = wb; pad = 0;
+    ovOffx = offx = ri ? ri->RxOffset >> 3 : 0;   /* shortcut: a scroll to a byte column; Workbench does not scroll */
+    ovTop = t; ovRows = (WORD)rows; bot = (WORD)(t + rows - 1);
+    size = (LONG)wb * rows;
+    if (!(ovBuf = AllocMem(size, MEMF_CHIP | MEMF_CLEAR))) return 0;
+    sS = AllocMem(size, MEMF_CHIP | MEMF_CLEAR); sD = AllocMem(size, MEMF_CHIP); sN = AllocMem(size, MEMF_CHIP | MEMF_CLEAR);
+    soft = 1;
+    if (!sS || !sD || !sN) { softFree(); FreeMem(ovBuf, size); ovBuf = NULL; return 0; }
+    spen = -1; rgbNow = 0xffffff; have = 0; alt = NULL; runIns = NULL;
+    spp = rfPaper >= 0 && rfPaper < (1 << sdep) ? rfPaper : 0; srgb = 0xffffffffUL;
+    if (GfxBase->LibNode.lib_Version >= 39 && vp->ColorMap->PalExtra) {
+        struct ColorMap *cm = vp->ColorMap;
+        WORD i, n = 1 << sdep;
+        for (i = 0; i < n; i++) {   /* in use: the pen cannot be had alone */
+            sUsed[i] = (LONG)ObtainPen(cm, i, 0, 0, 0, PENF_EXCLUSIVE | PENF_NO_SETCOLOR) < 0;
+            if (!sUsed[i]) ReleasePen(cm, i);
+        }
+        sUsed[spp] = 1;
+        sk = ovTwinBit(sUsed, n, spp);
+        for (i = 0; sk >= 0 && i < n; i++)
+            sTwin[i] = sUsed[i] && !sUsed[i ^ (1 << sk)]
+                       && (LONG)ObtainPen(cm, i ^ (1 << sk), 0, 0, 0, PENF_EXCLUSIVE | PENF_NO_SETCOLOR) >= 0;
+        if (sk >= 0 && !sTwin[spp]) softUntwin();
+    }
+    ovSync();
+    return 1;
+}
+
+/* the band shows img in the pen nearest c24: one XOR blit of the old image (old pen bits) and the new one (new pen
+   bits) against the paper, so each pixel changes once and the text around the drawing is kept */
+static void softPut(UBYTE *img, ULONG c24)
+{
+    struct BitMap s;
+    UWORD *a = (UWORD *)sS, *n = (UWORD *)img, *d = (UWORD *)sD, diff = 0, c = ovHi(c24);
+    LONG k, e, best = 0x7fffffffL;
+    WORD i, np = -1, pp = rfPaper >= 0 && rfPaper < (1 << sdep) ? rfPaper : 0, dr, dg, db;
+    UBYTE om, nm, m = 0;
+    if (sk >= 0) {
+        pp = spp; np = pp ^ (1 << sk);
+        if (c24 != srgb) {
+            for (i = 0; i < (1 << sdep); i++)
+                if (sTwin[i]) SetRGB32(vp, i ^ (1 << sk), (c24 >> 16 & 0xff) * 0x01010101UL, (c24 >> 8 & 0xff) * 0x01010101UL, (c24 & 0xff) * 0x01010101UL);
+            srgb = c24;
+        }
+    } else for (i = 0; i < (1 << sdep); i++) {
+        LONG g = GetRGB4(vp->ColorMap, i);
+        if (i == pp || g < 0) continue;
+        dr = (WORD)((g >> 8) & 15) - ((c >> 8) & 15); dg = (WORD)((g >> 4) & 15) - ((c >> 4) & 15); db = (WORD)(g & 15) - (c & 15);
+        if ((e = (LONG)dr * dr + dg * dg + db * db) < best) { best = e; np = i; }
+    }
+    if (np < 0) return;
+    WaitBlit();   /* the caller's last blits are in img */
+    for (k = 0; k < size >> 1; k++) diff |= d[k] = a[k] ^ n[k];
+    if (!diff && np == spen) return;
+    om = (UBYTE)(spen < 0 ? 0 : spen ^ pp); nm = (UBYTE)(np ^ pp);
+    InitBitMap(&s, sdep, ovBpr * 8, ovRows);
+    for (i = 0; i < sdep; i++) {
+        WORD o = (om >> i) & 1, w = (nm >> i) & 1;
+        s.Planes[i] = o && w ? sD : o ? sS : img;
+        if (o | w) m |= (UBYTE)(1 << i);
+    }
+    if (m) {
+        struct View *av = GfxBase->ActiView;
+        /* the blit goes a plane at a time: one the beam overtakes shows rows half old, half new (static black
+           lines), so it starts as the beam leaves the band and has a frame before the beam is back */
+        if (av) {
+            WORD e = av->DyOffset + ((vp->DyOffset + ovTop + ovRows) >> ((vp->Modes & LACE) ? 1 : 0)), p, q = VBeamPos();
+            while ((p = VBeamPos()) <= e && p >= q) q = p;   /* p < q: the frame ended first (band at the bottom) */
+        }
+        BltBitMap(&s, 0, 0, sbm, 0, sy, ovBpr * 8, ovRows, 0x60, m, NULL);
+    }
+    WaitBlit();
+    if (img != sS) CopyMem(img, sS, size);
+    spen = np;
+}
+
+/* ovShow, soft: the rows the pointer slots (WOBBLE, BARRELROLL) point at, else ovBuf (MELT) */
+static void softShow(void)
+{
+    UBYTE *img = ovBuf;
+    ULONG c24 = rgbNow;
+    WORD r, o = ovRows - slRows;   /* BARRELROLL: rows above its first slot line show ovBuf itself */
+    if (sl && slK >= 2 && slReg[0] == 0xe0 && slReg[1] == 0xe2) {
+        for (r = 0; r < ovRows; r++) {
+            struct OvSlot *s = r >= o ? &sl[(r - o) * slK] : NULL;
+            UBYTE *p = s ? (UBYTE *)((((ULONG)(UWORD)s[0].ins->DESTDATA << 16) | (UWORD)s[1].ins->DESTDATA) - ovOffx)
+                         : ovBuf + (LONG)r * ovBpr;
+            CopyMem(p, sN + (LONG)r * ovBpr, ovBpr);
+        }
+        img = sN;
+        if (slK > 2) c24 = ovRgb24((UWORD)sl[(slRows >> 1) * slK + 2].ins->DESTDATA);
+    }
+    softPut(img, c24);
+}
+
+void ovResync(void)
+{
+    if (!soft) return;
+    ovSync();
+    spen = -1;   /* nothing of the old image is on screen any more */
+    softPut(sS, rgbNow);
+}
 
 WORD ovStartRows(struct ViewPort *v, struct BitMap *bm, WORD t, WORD b, WORD same)
 {
     LONG bc;
     WORD i, n;
     if (ovBuf) return 0;
-    vp = v; depth = bm->Depth;
+    vp = v; depth = bm->Depth; soft = 0;
     /* interlace: whole field lines (a copper wait cannot split a pair), so each field reads rows 0, 2, .. of the band
        shortcut: an odd top starts the band a row early and an even bottom ends it a row early, the rows
        dotmatrix.c beam()'s waits cover; per-field lists if a caller needs the exact rows */
     lace = (vp->Modes & LACE) ? 1 : 0;
+    if (b < t) return 0;
+    if (((vp->Modes & LACE) && !(same & OV_SAME)) || !ovFits(depth, vp->Modes, ovgHwfmode())
+        || (bc = ovgHwbplcon0()) < 0 || ((bc >> 12) & 7) != depth || (bc & 0x0010))   /* 0x10: BPU3, 8 planes */
+        return (same & OV_SOFT) ? softStart(bm, t, b) : 0;
     if (lace) { t &= ~1; b = (b - 1) | 1; }
     bot = b;
-    if (((vp->Modes & LACE) && !same) || !ovFits(depth, vp->Modes, ovgHwfmode()) || b < t) return 0;
-    if ((bc = ovgHwbplcon0()) < 0 || ((bc >> 12) & 7) != depth || (bc & 0x0010)) return 0;   /* 0x10: BPU3, 8 planes */
     ovBpr = bm->BytesPerRow;   /* interleaved: the whole row of all planes, which the screen's modulo steps over */
     if (!ovgOffx(vp, bm, &offx)) return 0;
     pad = offx < 0 ? -offx : 0;
@@ -106,15 +268,18 @@ WORD ovStartRows(struct ViewPort *v, struct BitMap *bm, WORD t, WORD b, WORD sam
 static void dropList(void)
 {
     if (!list) return;
-    Forbid(); vp->UCopIns = prevIns; Permit();
-    RethinkDisplay();
+    if (!soft) {
+        Forbid(); vp->UCopIns = prevIns; Permit();
+        RethinkDisplay();
+    }
     FreeCopList(list->FirstCopList);
     FreeMem(list, sizeof(*list));
     list = NULL; runIns = NULL;
+    if (sl) { FreeMem(sl, slN); sl = NULL; }
 }
 
 void ovMove(struct UCopList *u, UWORD reg, UWORD v) { CMove(u, (APTR)(0xdff000 + reg), v); CBump(u); }   /* P1 */
-void ovWait(struct UCopList *u, WORD y) { CWait(u, y >> lace, 0); CBump(u); }
+void ovWait(struct UCopList *u, WORD y) { CWait(u, waitRow(y, lace), 0); CBump(u); }   /* the screen row (waitRow) */
 
 void ovPoint(struct UCopList *u, WORD r)
 {
@@ -165,11 +330,78 @@ void ovPenLo(struct UCopList *u, UWORD reg, UWORD v, WORD pen)
 void ovInstall(struct UCopList *u)
 {
     struct UCopList *old = list;
+    if (soft) {   /* kept for its slot values, not shown */
+        if (old) { FreeCopList(old->FirstCopList); FreeMem(old, sizeof(*old)); }
+        list = u; return;
+    }
     if (!old) prevIns = vp->UCopIns;
     Forbid(); vp->UCopIns = u; Permit();
     RethinkDisplay();
     if (old) { FreeCopList(old->FirstCopList); FreeMem(old, sizeof(*old)); }
-    list = u; have = 0; runIns = NULL;
+    list = u; have = 0; runIns = NULL; slHw = NULL;
+}
+
+/* In-place frames (W245; WOBBLE's scan and poke made common): a frame pokes only the value words that change instead
+   of building a list and merging it (RethinkDisplay: about a quarter second per merge on a 68000, copperletters P2).
+   The caller builds its list once with a fixed structure: per band line r, k moves recorded with ovSlot(u, r, j)
+   right after each, in the same order on every line, and none of those registers in its header (the scan takes the
+   first move of each register after ovHead's plane pointer marker). Each frame: ovPoke the values, then ovShow */
+WORD ovSlots(WORD rows, WORD k)
+{
+    if (sl) { FreeMem(sl, slN); sl = NULL; }
+    slN = (LONG)rows * k * sizeof(*sl);
+    if (k > OV_SLOTK || !(sl = AllocMem(slN, MEMF_PUBLIC | MEMF_CLEAR))) return 0;
+    slRows = rows; slK = k; slHw = NULL;
+    return 1;
+}
+
+void ovSlot(struct UCopList *u, WORD r, WORD j)
+{
+    struct CopIns *c = u->CopList->CopPtr - 1;
+    sl[r * slK + j].ins = c;
+    slReg[j] = (UWORD)(c->DESTADDR & 0x1fe);
+}
+
+/* the value words in the merged long-frame list, in move order after the marker; 0 = not all there (another screen
+   in front, interlace: two lists) */
+static WORD slScan(void)
+{
+    struct cprlist *h = GfxBase->ActiView ? GfxBase->ActiView->LOFCprList : NULL;
+    UWORD *w, pth = (UWORD)(0xe0 + 4 * ovDepth), r;
+    LONG i, n = (LONG)slRows * slK, m = 0;
+    WORD in = 0, j = 0;
+    slHw = NULL;
+    if (!h || lace) return 0;
+    for (i = 0, w = h->start; i < h->MaxCount && w[0] != 0xffff && m < n; i++, w += 2) {
+        if (w[0] & 1) continue;   /* a WAIT or SKIP, not a move */
+        r = w[0] & 0x1fe;
+        if (!in) in = r == pth + 2;
+        else if (r == slReg[j]) { sl[m++].w = w + 1; if (++j == slK) j = 0; }
+    }
+    if (m < n) return 0;
+    slHw = h->start;
+    return 1;
+}
+
+void ovPoke(WORD r, WORD j, UWORD v)
+{
+    struct OvSlot *s = &sl[r * slK + j];
+    if (soft) { s->ins->DESTDATA = (WORD)v; return; }
+    if (!slMiss) {
+        struct cprlist *h = GfxBase->ActiView ? GfxBase->ActiView->LOFCprList : NULL;
+        if ((!h || h->start != slHw || (sl[0].w[-1] & 0x1fe) != slReg[0]) && !slScan()) slMiss = 1;
+        else slMiss = -1;   /* checked for this frame */
+    }
+    if (slMiss < 0) *s->w = v;
+    s->ins->DESTDATA = (WORD)v;
+}
+
+/* end of a frame's pokes: when the words were not found, merge the user list again (copperletters.c's fallback) */
+void ovShow(void)
+{
+    if (soft) softShow();
+    else if (slMiss > 0) RethinkDisplay();
+    slMiss = 0;
 }
 
 /* the band list ovColour and ovLines install: overlay colour n+lp starts at c0 and, with line, changes per overlay
@@ -225,6 +457,7 @@ static WORD build(ULONG c24, const UWORD *line, const UWORD *pens, const UWORD *
 void ovColour24(ULONG rgb)
 {
     if (!aga) rgb = ovRgb24(ovHi(rgb));   /* 12 bits shown: rebuild only when those change */
+    if (soft && ovBuf) { softPut(ovBuf, rgb); rgbNow = rgb; have = 1; return; }   /* ovBuf may have changed: shown again */
     if (!ovBuf || (have && rgb == rgbNow)) return;
     if (build(rgb, NULL, NULL, NULL, 0, 0)) { rgbNow = rgb; have = 1; }
 }
@@ -279,7 +512,8 @@ void ovFlip(UWORD rgb)
     WORD first = !list;
     if (!alt) { ovColour(rgb); return; }
     WaitBlit();   /* the step's last blits are in the plane */
-    if (!flipRun(c24)) {
+    if (soft) softPut(ovBuf, c24);
+    else if (!flipRun(c24)) {
         if (!build(c24, NULL, NULL, NULL, 0, 0)) return;   /* no memory: the shown step stays, the next is drawn over this */
         if (!first) WaitTOF();   /* the new list runs from the next frame: until then the old plane is on display */
     }
@@ -289,7 +523,14 @@ void ovFlip(UWORD rgb)
 
 void ovLines(const UWORD *line, const UWORD *pens, const UWORD *ink, WORD ip, WORD lp)
 {
-    if (ovBuf) build(ovRgb24(line[0]), line, pens, ink, ip, lp);
+    if (ovBuf && !soft) build(ovRgb24(line[0]), line, pens, ink, ip, lp);
+}
+
+void ovOff(void)
+{
+    if (!soft || spen < 0) return;
+    BltClear(sN, size, 0); WaitBlit();
+    softPut(sN, rgbNow);
 }
 
 void ovStop(void)
@@ -297,5 +538,6 @@ void ovStop(void)
     dropList();
     if (alt) { FreeMem(alt - pad, size); alt = NULL; }
     if (ovBuf) { FreeMem(ovBuf - pad, size); ovBuf = NULL; }
+    softFree();   /* the last frame stays when it is the text land() types over it; else the caller takes it off first (ovOff) */
     have = 0;
 }

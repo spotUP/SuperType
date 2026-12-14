@@ -72,7 +72,7 @@ WORD mtEnd(const UBYTE *dl, WORD cols, WORD h)
 static struct ConUnit *mcu;
 static struct BitMap sbm, obm;   /* the saved grab, and a 1-plane view of ovBuf */
 static PLANEPTR src;
-static WORD sw, H, X0, XS, cols, bgReg;
+static WORD sw, H, X0, XS, cols, bgReg, built;
 static UWORD fg;
 static UBYTE dl[MT_COLS];
 static WORD was[MT_COLS];
@@ -112,7 +112,7 @@ WORD meltGrab(struct ConUnit *cu, WORD (*rnd)(WORD))
     if (H <= 0 || H > MT_MAXH || w <= 0 || X0 < 0 || X0 + w > bm->BytesPerRow * 8 || T < 0 || T + H > bm->Rows) return 0;
     if (!shown(win, X0, T, X0 + w - 1, T + H - 1)) return 0;
     ry = scr->ViewPort.RasInfo->RyOffset;
-    if (!ovStart(&scr->ViewPort, bm, T - ry, T - ry + H - 1)) return 0;
+    if (!ovStartRows(&scr->ViewPort, bm, T - ry, T - ry + H - 1, OV_SOFT)) return 0;
     sw = ovBpr * 8;
     if (!(src = AllocRaster(sw, H))) { ovStop(); return 0; }
     InitBitMap(&sbm, 1, sw, H); sbm.Planes[0] = src;
@@ -152,19 +152,27 @@ static void heat(WORD lv)
     WORD i, r, n = 1 << ovDepth, k = (H + 1) >> 1;
     LONG acc = 0;
     WORD row = 0;
-    if (bgReg < 0 || !(u = AllocMem(sizeof(*u), MEMF_PUBLIC | MEMF_CLEAR))) return;
-    UCopperListInit(u, OV_HT + 7 + 2 * n + 2 * k);
-    ovHead(u);
-    for (i = 0; i < n; i++) ovMove(u, 0x180 + 2 * (n + i), fg);
+    if (bgReg < 0) return;
+    if (!built) {   /* one list, its row colours poked in place after (W245); bgReg out of the header: the scan's first */
+        if (!ovSlots(k, 1) || !(u = AllocMem(sizeof(*u), MEMF_PUBLIC | MEMF_CLEAR))) { bgReg = -1; return; }
+        UCopperListInit(u, OV_HT + 7 + 2 * n + 2 * k);
+        ovHead(u);
+        for (i = 0; i < n; i++) if (0x180 + 2 * (n + i) != bgReg) ovMove(u, 0x180 + 2 * (n + i), fg);
+        for (r = 0; r < H; r += 2) {
+            ovWait(u, ovTop + r);
+            ovMove(u, (UWORD)bgReg, fg); ovSlot(u, r >> 1, 0);
+        }
+        ovTail(u);
+        CEND(u);
+        ovInstall(u);
+        built = 1;
+    }
     for (r = 0; r < H; r += 2) {
         /* row = 32 * r / H without a divide */
         for (acc += 64; acc >= H && row < 32; acc -= H) row++;
-        ovWait(u, ovTop + r);
-        ovMove(u, (UWORD)bgReg, mix(fg, 0xf60, (WORD)((row * lv) >> 5)));
+        ovPoke(r >> 1, 0, mix(fg, 0xf60, (WORD)((row * lv) >> 5)));
     }
-    ovTail(u);
-    CEND(u);
-    ovInstall(u);
+    ovShow();
 }
 
 void meltRun(WORD (*wait)(WORD))
@@ -175,7 +183,9 @@ void meltRun(WORD (*wait)(WORD))
        so with BLACK the glow went on pen 0's colour, under no pixel (AGA rig 33 2026-12-05) */
     if (rfProbe(mcu), rfPaper >= 0) bg = rfPaper;
     bgReg = bg < (1 << ovDepth) ? 0x180 + 2 * ((1 << ovDepth) + bg) : -1;
+    ovResync();   /* soft overlay: the clear took the grabbed text too */
     for (c = 0; c < cols; c++) was[c] = 0;
+    built = 0;
     end = mtEnd(dl, cols, H);
     fxSync();
     for (f = 1; f <= end; f = fxNext(f, 1, end)) {
@@ -190,9 +200,11 @@ void meltRun(WORD (*wait)(WORD))
             was[c] = o;
         }
         if (lv < 32) heat(lv = f < 32 ? f : 32);
+        ovShow();   /* soft overlay: the frame's blits shown (hardware: the plane shows itself) */
         if (wait(1) || win->LeftEdge != wl || win->TopEdge != wt) break;
     }
     WaitBlit();
+    BltClear(ovBuf, (ULONG)ovBpr * ovRows, 0); ovShow();   /* soft overlay: what is left of the text goes before ovStop */
     ovStop();
     FreeRaster(src, sw, H);
     src = NULL;

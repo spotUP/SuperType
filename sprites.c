@@ -122,7 +122,7 @@ void scMove(UBYTE c, WORD cols, WORD ymax, WORD *col, WORD *row)
     else if (c == '\n' || (c >= ' ' && c != 127 && !(c >= 0x80 && c < 0xa0) && *col >= cols)) {
         *col = c != '\n';
         if (*row < ymax) ++*row;
-    }
+    } else if (c >= ' ' && c != 127 && !(c >= 0x80 && c < 0xa0)) ++*col;   /* a glyph: put() passes every byte (RTG skip cell) */
 }
 
 /* a carrier's landing place on one axis: cell n of size pixels from origin, the glyph (twice the cell high, and as

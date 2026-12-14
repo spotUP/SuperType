@@ -48,6 +48,20 @@ WORD shAt(WORD s, WORD h, WORD f, WORD i)
     return (WORD)(s + (((LONG)(WORD)(h - s) * rfEase((WORD)(2 * f - (i >> 1))) + 2048) >> 12));
 }
 
+/* the out fall: gravity in 1/256 px a frame per frame, times a (2 on a laced screen, its pixels half as tall);
+   SH_OUT caps the loop that runs until every piece is off the window (the worst, the top row thrown fully up,
+   leaves a 1024-line window by frame ~165) */
+#define SH_G 40
+#define SH_OUT 256
+
+/* frames until a piece at y (8.8 px) with speed vy falls to line H or below; SH_OUT + 1 when it never does */
+static WORD shGone(LONG y, WORD vy, WORD H, WORD a)
+{
+    WORD f;
+    for (f = 0; f <= SH_OUT && (WORD)(y >> 8) < H; f++) { vy += SH_G * a; y += vy; }
+    return f;
+}
+
 #ifndef SH_HOST
 extern struct ExecBase *SysBase;
 
@@ -88,7 +102,7 @@ static WORD band(struct ConUnit *cu, WORD H)
     cx0 = cu->cu_Window->LeftEdge + cu->cu_XROrigin; cx1 = cx0 + (cu->cu_XMax + 1) * xs;
     if (cx0 < 0) cx0 = 0;
     if (cx1 > sw) cx1 = sw;
-    if (cx1 <= cx0 || !ovStart(&scr->ViewPort, scr->RastPort.BitMap, t, t + H - 1)) return 0;
+    if (cx1 <= cx0 || !ovStartRows(&scr->ViewPort, scr->RastPort.BitMap, t, t + H - 1, OV_SOFT)) return 0;
     oy = t - ovTop;   /* overlay row of text line 0 */
     InitBitMap(&obm, 1, ovBpr * 8, ovRows);
     ovDouble();
@@ -147,10 +161,12 @@ void shOut(struct ConUnit *cu, BPTR out, WORD bpen, UWORD fg, WORD (*wait)(WORD)
     WORD W = (cu->cu_XMax + 1) * cu->cu_XRSize, H = (cu->cu_YMax + 1) * cu->cu_YRSize;
     WORD T = win->TopEdge + cu->cu_YROrigin, sw = (scr->Width + 15) & ~15, wl = win->LeftEdge, wt = win->TopEdge;
     WORD n = 0, r, c, y, b, b0, b1, p, f, g, st, live, hw = W >> 1, hh = H >> 1, dx, dy;
+    WORD a = (scr->ViewPort.Modes & LACE) ? 2 : 1;   /* vertical speeds in lines: a laced line is half as tall */
     PLANEPTR pl = NULL;
     UBYTE *d, m0, m1;
     LONG np = (LONG)(cu->cu_XMax + 1) * (cu->cu_YMax + 1), psz;
 
+    ovSync();   /* the text to grab is on screen */
     if (np > SH_MAX) np = SH_MAX;
     psz = np * sizeof(*P);   /* every cell with ink is one piece */
     /* no memory for the pieces: as a covered window, the console is only cleared */
@@ -185,7 +201,7 @@ void shOut(struct ConUnit *cu, BPTR out, WORD bpen, UWORD fg, WORD (*wait)(WORD)
                 /* outward from the centre, faster at the edge, a little upward, jittered */
                 dx = x + (xs >> 1) - cx0 - hw; dy = r * ys + (ys >> 1) - hh;
                 P[n].vx = (WORD)(dv((LONG)dx * 1024, hw ? hw : 1) + (WORD)(rnd() & 511) - 256);
-                P[n].vy = (WORD)(dv((LONG)dy * 768, hh ? hh : 1) - 384 - (WORD)(rnd() & 511));
+                P[n].vy = (WORD)((dv((LONG)dy * 768, hh ? hh : 1) - 384 - (WORD)(rnd() & 511)) * a);
                 n++;
             }
     }
@@ -195,16 +211,17 @@ void shOut(struct ConUnit *cu, BPTR out, WORD bpen, UWORD fg, WORD (*wait)(WORD)
         for (r = 0; r < n; r++) put(P[r].sx, P[r].sy, P[r].sx, P[r].sy);
         ovFlip(fg); WaitTOF();
     }
-    Write(out, (APTR)"\f", 1);
+    Write(out, (APTR)ST_CLS, sizeof(ST_CLS) - 1);
+    ovResync();   /* soft overlay: the clear took the drawn pieces too */
     st = step(n);
     fxSync();
-    for (f = st, g = 0; n && f <= 64; g = f, f = fxNext(f, st, 64)) {
+    for (f = st, g = 0; n && f <= SH_OUT; g = f, f = fxNext(f, st, SH_OUT)) {   /* until no piece is left */
         clear();
         for (r = 0, live = 0; r < n; r++) {
             WORD x, yy;
             WORD t;
             for (t = g; t < f; t += st) {   /* the steps passed over too */
-                P[r].vy += 40 * st;
+                P[r].vy += SH_G * a * st;
                 P[r].x += (LONG)P[r].vx * st; P[r].y += (LONG)P[r].vy * st;
             }
             x = (WORD)(P[r].x >> 8); yy = (WORD)(P[r].y >> 8);
@@ -215,7 +232,7 @@ void shOut(struct ConUnit *cu, BPTR out, WORD bpen, UWORD fg, WORD (*wait)(WORD)
         if (!live || wait(st) || win->LeftEdge != wl || win->TopEdge != wt) break;
         ovFlip(mix(fg, 0xf80, f >> 1));   /* right after the wait: the beam is above the band */
     }
-    if (n) { WaitTOF(); ovStop(); }
+    if (n) { WaitTOF(); ovOff(); ovStop(); }   /* soft overlay: the pieces still in flight */
     if (pl) { WaitBlit(); FreeRaster(pl, sw, H); }
     if (P) { FreeMem(P, psz); P = NULL; }
 }

@@ -9,7 +9,10 @@
  *  - a user copper list re-colours the console's text pen on every scanline from the first typed row down to
  *    the cursor row (the Happy Cursor method, whole scanlines), scrolling the colour wheel; after the text it
  *    holds, then fades back to the pen's own colour and is removed;
- *  - no copper on RTG or when the pen is beyond 31: plain typewriter;
+ *  - RTG has no copper: deeper than 8 bits the typed rows' text pixels are recoloured in software through
+ *    cybergraphics.library, scanline by scanline in the same wheel (rtgPaint); the console scrolls and redraws its
+ *    own text, so scrolled text keeps being repainted and redrawn text is plain until the next frame paints it;
+ *    8-bit RTG, BLACK on RTG, or a planar pen beyond 31: plain typewriter;
  *  - redirected output, TO or PLAIN: a plain copy, as Type writes it.
  * Ctrl-C aborts, Ctrl-D finishes the text at once. A rerun with QUIT or SPEED and no file reaches the running copy.
  * entry() must stay the first function in the file: with no startup code DOS jumps to the first byte.
@@ -57,7 +60,7 @@ struct IntuitionBase *IntuitionBase;
 
 struct STPort { struct MsgPort mp; WORD speed; };
 /* Version tag for the Version command; not static so the linker keeps it. */
-const char stVersion[] = "$VER: SuperType 1.0 (12.12.2026)";
+const char stVersion[] = "$VER: SuperType 1.0.1 (14.12.2026)";
 static const char tmpl[] = "FROM/M,TO/K,COLOUR=COLOR/K,SPEED/K/N,SEED/K/N,PLAIN/S,SCRIPT/S,QUIT/S,PRINTER/S,PICTURE/S,FALLINGROWS/S,CARRIERS/S,SCANNER/S,RASTERBARS/S,COPPERLETTERS/S,BLACK/S,EAT/S,BARRELROLL/S,WOBBLE/S,MELT/S,SHATTER/S,VECTOR/S,CRACKTRO/S,CLICK/S,ONCE/S,REVEAL/K,BORDER/K,SHOWREEL/S,BACKGROUND/S,KEEP/K";
 enum { A_FROM, A_TO, A_COLOUR, A_SPEED, A_SEED, A_PLAIN, A_SCRIPT, A_QUIT, A_PRINTER, A_PICTURE, A_FALL, A_CARRIERS, A_SCAN, A_RASTER, A_COPPER, A_BLACK, A_EAT, A_BARREL, A_WOBBLE, A_MELT, A_SHATTER, A_VECTOR, A_CRACK, A_CLICK, A_ONCE, A_REVEAL, A_BORDER, A_REEL, A_BACK, A_KEEP, A_N };
 static const char usage[] = "SuperType FROM/M,TO/K,COLOUR=RAINBOW|NONE,SPEED=<percent>,SEED=<n>,PLAIN/S,SCRIPT/S,QUIT/S,PRINTER/S,PICTURE/S,FALLINGROWS/S,CARRIERS/S,SCANNER/S,RASTERBARS/S,COPPERLETTERS/S,BLACK/S,EAT/S,BARRELROLL/S,WOBBLE/S,MELT/S,SHATTER/S,VECTOR/S,CRACKTRO/S,CLICK/S,ONCE/S,REVEAL=<style>,BORDER=ON|OFF,SHOWREEL/S,BACKGROUND/S,KEEP=ON|OFF\n";
@@ -98,6 +101,21 @@ static UBYTE keep = 1;   /* KEEP=ON|OFF: the rainbow stays on the typed rows aft
 static WORD rbAge = 2;   /* real frames since the band's last rbCopper (tick): the first tick draws it */
 static ULONG tStock;
 static const UWORD spReg[4] = { 19, 23, 27, 31 };   /* colour 3 of each sprite pair: CARRIERS' glyphs (sprites.c) */
+
+/* the rainbow on RTG deeper than 8 bits (rtgPaint): the Happy Cursor cgx method, its stubs copied (no shared lib) */
+static UBYTE rbRtg;
+static ULONG tRgb[WHEEL];   /* the wheel's colours at tFade/tStock, 24 bits */
+static ULONG rtgPaper;   /* the paper's colour: every other pixel in the typed rows is text */
+static UBYTE rtgPaperOk;   /* rtgPaper measured (rtgMajor) since rbStart */
+static UBYTE *rtgBuf;   /* one scanline of RGB bytes, rtgCap bytes */
+static LONG rtgCap;
+static struct Library *CyberGfxBase;
+static void cgxReadArr(__reg("a6") struct Library *b, __reg("a0") APTR dst, __reg("d0") UWORD dx, __reg("d1") UWORD dy,
+                       __reg("d2") UWORD mod, __reg("a1") struct RastPort *rp, __reg("d3") UWORD x, __reg("d4") UWORD y,
+                       __reg("d5") UWORD w, __reg("d6") UWORD h, __reg("d7") ULONG fmt) = "\tjsr\t-120(a6)";
+static void cgxWriteArr(__reg("a6") struct Library *b, __reg("a0") APTR src, __reg("d0") UWORD sx, __reg("d1") UWORD sy,
+                        __reg("d2") UWORD mod, __reg("a1") struct RastPort *rp, __reg("d3") UWORD x, __reg("d4") UWORD y,
+                        __reg("d5") UWORD w, __reg("d6") UWORD h, __reg("d7") ULONG fmt) = "\tjsr\t-126(a6)";
 
 static UBYTE v37;
 static UBYTE *argPtr;
@@ -145,6 +163,8 @@ LONG entry(__reg("a0") UBYTE *ap, __reg("d0") LONG al)
    byte, and a static function placed above entry ran instead of it (the shell said "Unknown command") */
 #include "border.h"
 #include "fxstep.h"
+#include "rbband.h"   /* needs WHEEL */
+#include "rtgpaint.h"
 #include "upcmd.h"   /* vtcon handler/: one slash line to the UP-Term window (BORDER) */
 
 /* xorshift16: SEED gives repeatable runs; rnd(n) = 0..n-1 without a divide */
@@ -212,25 +232,47 @@ WORD bplcon3(struct ViewPort *v) { return sysReg(v, 0x106, 0x0c00); }
 /* one frame of the rainbow: every scanline of the typed rows gets its colour, as one piccopper fragment (the
    follower's way, fShow): the merge puts the stock colour back below the band, pcpSet pokes when only the colours
    moved, a new list and one RethinkDisplay when the layout did. With CARRIERS the sprite colours follow the same
-   wheel over the whole inner window, so a carrier lands in its row's colour; outside the typed rows the pen keeps
+   wheel over the whole inner window, one held colour per text row (rbband.h: the A500 could not write 5 entries
+   per scanline every update), so a carrier lands in its row's colour; outside the typed rows the pen keeps
    its stock colour. On AGA every entry carries its low nibbles (24 bits), and with carriers on a high resolution
    screen the slot owns SPRES on its lines (pcpSpres): sprite pixels of the screen's resolution (sprites.c ps 0). */
-static void rbCopper(void)
+/* the typed rows' scanlines on the screen, y0..y1, clipped to the window's inner bottom bot */
+static void rbRows(WORD *y0, WORD *y1, WORD *bot)
 {
-    WORD top = startRow, y0, y1, a, b, bot, ry = cu->cu_YRSize, y, r, hs, nr, p, ps;
-    UWORD sp;
-    LONG n, need;
-    UBYTE regs[8];
+    WORD top = startRow, ry = cu->cu_YRSize;
     /* the cursor row: vtcon hands out a ROM unit it never writes through (cu_YCP stays 0, owner rig 32: only the
        first row in colour), so the counted row: sprites.c's with CARRIERS, put's (scMove) for the typed text */
     WORD cy = carried ? scRow() : trow;
     if (cy - nl < top) top = cy - nl;   /* the window scrolled: the typed rows moved up */
     if (top < 0) top = 0;
     rbTop = top; rbCy = cy;
-    y0 = win->TopEdge + cu->cu_YROrigin + top * ry;
-    y1 = win->TopEdge + cu->cu_YROrigin + (cy + 1) * ry - 1;
-    bot = win->TopEdge + win->Height - win->BorderBottom - 1;
-    if (y1 > bot) y1 = bot;
+    *y0 = win->TopEdge + cu->cu_YROrigin + top * ry;
+    *y1 = win->TopEdge + cu->cu_YROrigin + (cy + 1) * ry - 1;
+    *bot = win->TopEdge + win->Height - win->BorderBottom - 1;
+    if (*y1 > *bot) *y1 = *bot;
+}
+
+/* the wheel's colours change only with the fade: once, not per line */
+static void rbWheel(void)
+{
+    WORD r;
+    if (fade == tFade && stock == tStock) return;
+    for (r = 0; r < WHEEL; r++) {
+        ULONG c = mix(mix(hue(r), 0xffffff, 90), stock, fade << 3);
+        tRgb[r] = c;
+        tHi[r] = (UWORD)(((c >> 12) & 0xf00) | ((c >> 8) & 0xf0) | ((c >> 4) & 0xf));
+        tLo[r] = (UWORD)(PCP_LO | ((c >> 8) & 0xf00) | ((c >> 4) & 0xf0) | (c & 0xf));
+    }
+    tFade = fade; tStock = stock;
+}
+
+static void rbCopper(void)
+{
+    WORD y0, y1, a, b, bot, ry = cu->cu_YRSize, r, hs, nr, p, ps;
+    UWORD sp;
+    LONG n, need;
+    UBYTE regs[8];
+    rbRows(&y0, &y1, &bot);
     a = sc ? win->TopEdge + win->BorderTop : y0; b = sc ? bot : y1;
     if (b < a) return;
     need = (LONG)(b - a + 1) * (sc ? 5 : 1);
@@ -244,31 +286,69 @@ static void rbCopper(void)
     hs = (vp->Modes & SUPERHIRES) ? 2 : (vp->Modes & HIRES) ? 1 : 0;
     sp = sc && aga && hs ? (UWORD)(PCP_SPRES | (hs + 1) << 6) : 0;   /* as scBplcon3: a lores screen keeps its SPRES */
     if (sp != rbSp) pcpSpres(rbSlot, rbSp = sp);
-    if (fade != tFade || stock != tStock) {   /* the wheel's colours change only with the fade: once, not per line */
-        for (r = 0; r < WHEEL; r++) {
-            ULONG c = mix(mix(hue(r), 0xffffff, 90), stock, fade << 3);
-            tHi[r] = (UWORD)(((c >> 12) & 0xf00) | ((c >> 8) & 0xf0) | ((c >> 4) & 0xf));
-            tLo[r] = (UWORD)(PCP_LO | ((c >> 8) & 0xf00) | ((c >> 4) & 0xf0) | (c & 0xf));
-        }
-        tFade = fade; tStock = stock;
-    }
+    rbWheel();
     for (r = 1, nr = 0; r < 32; r++)   /* by register: a line's entries sorted; the pen on a sprite register once */
         if ((sc && r >= 19 && !((r - 19) & 3)) || r == pen) regs[nr++] = (UBYTE)r;
     ps = sc && pen >= 19 && !((pen - 19) & 3);   /* the pen is a carrier register: every line has it */
     p = (a - y0) * 3 + shift;   /* hue()'s wrap, no division (68000) */
     while (p < 0) p += WHEEL;
     while (p >= WHEEL) p -= WHEEL;
-    for (y = a, n = 0; y <= b; y++) {
-        UWORD hi = tHi[p], lo = aga ? tLo[p] : 0;
-        WORD in = y >= y0 && y <= y1;
-        for (r = 0; r < nr; r++)
-            if (regs[r] != pen || in || ps) {
-                struct PcpEnt *e = &rbE[n++];
-                e->line = y; e->h = 0; e->reg = (UWORD)(0x180 + 2 * regs[r]); e->val = hi; e->lo = lo;
-            }
+    n = rbBand(rbE, a, b, y0, y1, win->TopEdge + cu->cu_YROrigin, ry, regs, nr, pen, ps, sc, p, tHi, tLo, aga);
+    pcpSet(rbSlot, rbE, n);
+}
+
+/* one frame of the rainbow on RTG deeper than 8 bits: no copper, so every text pixel of the typed rows (not the
+   paper) gets its scanline's colour from the same wheel, through cybergraphics.library on the window's own
+   RastPort with its layer locked; each scanline is read, recoloured in the buffer and written back in one
+   WritePixelArray, only when a pixel changed (a WriteRGBPixel per pixel was ~5 s a screen). The console draws
+   through the same layer lock, so no glyph lands between the read and the write. The console scrolls and redraws
+   its text itself: scrolled text is repainted where it lands, and redrawn text is plain until the next frame. */
+static void rtgPaint(void)
+{
+    struct RastPort *rp = win->RPort;
+    WORD y0, y1, bot, y, x, p, n, x0 = cu->cu_XROrigin, w = cu->cu_XRExtant - cu->cu_XROrigin + 1;
+    /* the cursor's cell, never painted: the console takes its cursor away by complementing the cell again, so a
+       painted block came back as a coloured square (rig 8) */
+    WORD cy0, cx0 = tcol * cu->cu_XRSize, cx1 = cx0 + cu->cu_XRSize;
+    rbRows(&y0, &y1, &bot);
+    cy0 = win->TopEdge + cu->cu_YROrigin + trow * cu->cu_YRSize;
+    if (y1 > win->TopEdge + cu->cu_YRExtant) y1 = win->TopEdge + cu->cu_YRExtant;
+    if (y1 < y0 || w < 1) return;
+    if ((LONG)w * 3 > rtgCap) {
+        if (rtgBuf) FreeMem(rtgBuf, rtgCap);
+        rtgCap = 0;
+        if (!(rtgBuf = AllocMem((LONG)w * 3, MEMF_PUBLIC))) { rb = 0; return; }
+        rtgCap = (LONG)w * 3;
+    }
+    rbWheel();
+    p = rtgPos(0, shift);
+    LockLayerRom(win->WLayer);   /* graphics.library: no layers.library base needed */
+    if (!rtgPaperOk) {   /* the paper from the first band line, before anything is painted */
+        cgxReadArr(CyberGfxBase, rtgBuf, 0, 0, (UWORD)(w * 3), rp, (UWORD)x0, (UWORD)(y0 - win->TopEdge), (UWORD)w, 1, 0);
+        rtgPaper = rtgMajor(rtgBuf, w);
+        /* and the text's colour from its first pixel, for the fade and the restore; no glyph yet: next frame */
+        for (y = y0; y <= y1 && !rtgPaperOk; y++) {
+            ULONG v;
+            WORD in = y >= cy0 && y < cy0 + cu->cu_YRSize;
+            cgxReadArr(CyberGfxBase, rtgBuf, 0, 0, (UWORD)(w * 3), rp, (UWORD)x0, (UWORD)(y - win->TopEdge), (UWORD)w, 1, 0);
+            if ((v = rtgFirstInk(rtgBuf, w, rtgPaper, in ? cx0 : 0, in ? cx1 : 0)) != 0xffffffffUL) { stock = v; rtgPaperOk = 1; }
+        }
+        if (!rtgPaperOk) { UnlockLayerRom(win->WLayer); return; }
+        rbWheel();
+    }
+    for (y = y0; y <= y1; y++) {
+        ULONG c = tRgb[p];
+        UBYTE *q = rtgBuf;
+        WORD wy = y - win->TopEdge, in = y >= cy0 && y < cy0 + cu->cu_YRSize;
+        cgxReadArr(CyberGfxBase, rtgBuf, 0, 0, (UWORD)(w * 3), rp, (UWORD)x0, (UWORD)wy, (UWORD)w, 1, 0);   /* RECTFMT_RGB */
+        for (x = 0, n = 0; x < w; x++, q += 3) {
+            ULONG v = (ULONG)q[0] << 16 | (ULONG)q[1] << 8 | q[2];
+            if (v != c && !(in && x >= cx0 && x < cx1) && rtgInk(v, rtgPaper)) { q[0] = (UBYTE)(c >> 16); q[1] = (UBYTE)(c >> 8); q[2] = (UBYTE)c; n++; }
+        }
+        if (n) cgxWriteArr(CyberGfxBase, rtgBuf, 0, 0, (UWORD)(w * 3), rp, (UWORD)x0, (UWORD)wy, (UWORD)w, 1, 0);
         if ((p += 3) >= WHEEL) p -= WHEEL;
     }
-    pcpSet(rbSlot, rbE, n);
+    UnlockLayerRom(win->WLayer);
 }
 
 /* the console unit behind our output: the handler answers ACTION_DISK_INFO with its console IORequest (as
@@ -327,7 +407,13 @@ static WORD prePen(void)
 static UBYTE rbLate;   /* BLACK: the rainbow's pen is measured from the first typed glyph (rbLatePen), no copper before */
 static WORD tPen = -1;   /* the text pen work() measured before the clear (rfProbe), -1: none */
 static WORD picInk = -2;   /* that measure for picBlit when the clear keeps the paper (no BLACK), -2: picBlit measures */
-static void rbStart(void)
+/* soft: BARRELROLL, WOBBLE, SHATTER, VECTOR. Above depth 4 they draw by the soft overlay (overlay.c OV_SOFT), which
+   takes any pen: the pen > 31 limit is the rainbow copper's (registers 1-31), so it does not stop them (vtcon on an
+   8-plane screen draws in pen 223, which left rb 0 and the four effects typing plainly). CARRIERS passes it too: its
+   sprites' colour 3 (registers 19-31) take the per-row band whatever the pen, and without rb scStart never ran, so
+   CARRIERS in a vtcon window at depth 8 typed plainly. rbCopper leaves a pen past 31 out of the band (regs 1-31 only).
+   shortcut: the landed text keeps pen 223's stock colour; colouring it needs BPLCON3 bank entries in piccopper */
+static void rbStart(WORD soft)
 {
     struct Screen *scr;
     ULONG t[3];
@@ -340,7 +426,15 @@ static void rbStart(void)
     if (pen < 1) pen = cu->cu_FgPen;
     /* below V39 only PRINTER, FALLINGROWS, SCANNER, BARRELROLL, SHATTER get here (colour is 0): no GetBitMapAttr/GetRGB32 (Line-F 8000000B on 1.3), dmStart checks */
     if (GfxBase->LibNode.lib_Version < 39) { rb = 1; return; }
-    if (!(GetBitMapAttr(scr->RastPort.BitMap, BMA_FLAGS) & BMF_STANDARD) || pen < 1 || pen > 31) return;   /* RTG */
+    if (pen < 1) return;
+    if (!(GetBitMapAttr(scr->RastPort.BitMap, BMA_FLAGS) & BMF_STANDARD)) {
+        /* RTG: no copper. Deeper than 8 bits rtgPaint recolours the pixels; 8 bits has no spare pens for a smooth
+           wheel, and BLACK's text pen is only known from its first glyph (rbLatePen counts planar pens): plain */
+        if (black || GetBitMapAttr(scr->RastPort.BitMap, BMA_DEPTH) <= 8) return;
+        if (!CyberGfxBase && !(CyberGfxBase = OpenLibrary("cybergraphics.library", 40))) return;
+        rtgPaperOk = 0;   /* rtgPaint measures it */
+        rbRtg = 1;
+    } else if (pen > 31 && !(soft && scr->RastPort.BitMap->Depth > 4)) return;
     GetRGB32(vp->ColorMap, pen, 1, t);
     stock = ((t[0] >> 8) & 0xff0000) | ((t[1] >> 16) & 0xff00) | (t[2] >> 24);
     aga = (GfxBase->ChipRevBits0 & GFXF_AA_ALICE) != 0;
@@ -478,7 +572,22 @@ static void rbBack(void)
 /* one idempotent restore for every exit path */
 static void rbStop(void)
 {
-    if (rbInk) rbBack();   /* before the copper goes: the pen's stock colour never shows */
+    if (rbRtg) {   /* the text back in its stock colour, also after Ctrl-C/D mid-band */
+        WORD f = fade;
+        if (rb) { fade = 32; rtgPaint(); fade = f; }
+        if (rtgBuf) { FreeMem(rtgBuf, rtgCap); rtgBuf = NULL; rtgCap = 0; }
+        rbRtg = 0;
+    }
+    if (rbSlot >= 0) {
+        /* the band at stock first (the fade's last step, no wait), on every exit: piccopper leave() re-merges without
+           rebuilding the hardware list, so a break mid-rainbow left the last poke's colours on screen (ST-CTRLC-DARK) */
+        WORD f = fade;
+        UBYTE s = sc;
+        fade = 32; sc = 0;   /* sc 0: the band alone, as a normal end after scStop */
+        rbCopper();
+        fade = f; sc = s;
+    }
+    if (rbInk) rbBack();   /* before the copper goes: the pen's stock colour never shows (W254) */
     if (rbSlot >= 0) { pcpClose(rbSlot); rbSlot = -1; }   /* the stock colours come back through the merge */
     if (rbE) { FreeMem(rbE, rbCap * sizeof(*rbE)); rbE = NULL; rbCap = 0; }
     rbSp = 0;
@@ -498,7 +607,7 @@ static void tick(void)
     lastVB = v;
     credit += (LONG)(d * stp->speed);
     if ((shift -= 2 * d) < 0) shift += WHEEL;
-    if (rb && !rbLate && (rbAge += d) >= 2) { rbAge = 0; rbCopper(); }   /* every 2nd real frame (W210: A1200 cost); shift still moves 2 a frame */
+    if (rb && !rbLate && (rbAge += d) >= 2) { rbAge = 0; if (rbRtg) rtgPaint(); else rbCopper(); }   /* every 2nd real frame (W210: A1200 cost); shift still moves 2 a frame */
     if (rbar) rbarFrame(d);
     if (cl) clFrame(fade, d);
     s = SetSignal(0, SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D);
@@ -1040,13 +1149,15 @@ static LONG work(void)
             if ((a[A_FALL] || a[A_BARREL] || a[A_WOBBLE] || a[A_VECTOR] || a[A_SHATTER]) && (cu || (cu = conUnit()))) { tPen = prePen(); rfClick = (WORD)!!a[A_CLICK]; }
             /* COPPERLETTERS, RASTERBARS, CARRIERS, PICTURE and the COLOUR=RAINBOW copper too: after the clear a blank window has no text pen to measure (clStart, rbStart, sprites.c, picBlit take this one) */
             if ((a[A_COPPER] || a[A_RASTER] || a[A_CARRIERS] || colour || a[A_PICTURE]) && (cu || (cu = conUnit()))) { tPen = prePen(); if (!black) picInk = tPen; }
-            if (!a[A_EAT] && !a[A_SHATTER] && (!a[A_CRACK] || a[A_BLACK])) say("\014");   /* EAT and SHATTER take the text on screen away and clear after;
+            if (!a[A_EAT] && !a[A_SHATTER] && (!a[A_CRACK] || a[A_BLACK])) say(ST_CLS);   /* EAT and SHATTER take the text on screen away and clear after;
                 CRACKTRO draws nothing in the Shell until its screen closes, then types plainly: the old text stays (BLACK still needs the clear) */
         }
         if (mlt) meltRun(fxWait);
         if (a[A_VECTOR] && a[A_COLOUR] && colour) say("SuperType: VECTOR switches COLOUR=RAINBOW off\n");
         if ((colour || a[A_PRINTER] || a[A_FALL] || a[A_CARRIERS] || a[A_SCAN] || a[A_RASTER] || a[A_COPPER] || a[A_EAT] || a[A_BARREL] || a[A_WOBBLE] || a[A_SHATTER] || a[A_VECTOR])
-            && !other && !a[A_CRACK]) rbStart();
+            && !other && !a[A_CRACK]) rbStart((WORD)(a[A_BARREL] || a[A_WOBBLE] || a[A_SHATTER] || a[A_VECTOR] || a[A_SCAN] || a[A_CARRIERS]));
+        /* SCANNER soft too: COLOUR=RAINBOW (the default) measures vtcon's text pen, 223 on an 8-plane screen, and a pen
+           past 31 failed this gate, so dmStart never ran and the page typed plainly (owner laced 640x512x8); beam() banks it */
         if ((a[A_PRINTER] || a[A_FALL] || a[A_SCAN] || a[A_BARREL] || a[A_WOBBLE] || a[A_SHATTER] || a[A_VECTOR]) && rb) {
             rb = 0; dm = (UBYTE)dmStart(cu, out, fxWait, a[A_PRINTER] ? 0 : a[A_FALL] ? 1 : a[A_BARREL] ? 3 : a[A_WOBBLE] ? 4 : a[A_SHATTER] ? 5 : a[A_VECTOR] ? 6 : 2,
                             a[A_PRINTER] || a[A_SCAN] ? -1 : tPen);   /* PRINTER, SCANNER: the unit's pens as before (W236 scope) */
@@ -1127,6 +1238,7 @@ close:
     if (vbOn) { RemIntServer(INTB_VERTB, &vbi); vbOn = 0; }
     if (rde) FreeArgs(rde);
     if (src) FreeDosObject(DOS_RDARGS, src);
+    if (CyberGfxBase) CloseLibrary(CyberGfxBase);
     if (IntuitionBase) CloseLibrary((struct Library *)IntuitionBase);
     if (GfxBase) CloseLibrary((struct Library *)GfxBase);
     return r;

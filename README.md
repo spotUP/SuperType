@@ -104,7 +104,11 @@ Copy `SuperType` to `C:` or any drawer in your path. It needs no library or conf
 
 ## Limits
 
-- **RTG screens have no copper: SuperType is a plain typewriter there**, no rainbow. Same for a text pen above 31.
+- **RTG screens have no copper.** On RTG deeper than 8 bits (with cybergraphics.library) the rainbow is painted in
+  software: the text pixels of the typed rows get their scanline's colour from the same wheel. The console scrolls and
+  redraws its own text, so scrolled text is repainted where it lands and redrawn text shows plain until the next frame
+  (every second frame). 8-bit RTG, and BLACK on any RTG screen, stay a plain typewriter; so does a planar text pen
+  above 31.
 - Happy Cursor's rainbow also uses the screen's user copper list. SuperType switches it off through Happy Cursor's
   public port while it types, and switches it back on after.
 - 50 Hz and 60 Hz screens type at their frame rate (60 Hz is 20% faster).

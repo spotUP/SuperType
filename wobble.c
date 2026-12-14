@@ -66,39 +66,6 @@ UWORD wbColour(WORD y, WORD f, UWORD fg)
 #define MAXL 512
 extern struct GfxBase *GfxBase;
 
-/* per band line: the PTH, PTL and colour moves in the user list and their value words in the merged hardware list;
-   AllocMem'd per run (not BSS: 12 KB taken by every SuperType run) */
-struct WbLine { struct CopIns *ins[3]; UWORD *slot[3]; };
-static struct WbLine *ln;
-static UWORD *hw;
-
-/* find the slots after the band's first plane pointer move (ovHead's) */
-static WORD scan(WORD rows, UWORD pth, UWORD creg)
-{
-    struct cprlist *h = GfxBase->ActiView ? GfxBase->ActiView->LOFCprList : NULL;
-    UWORD *w, r;
-    WORD i, k = 0, in = 0;
-    hw = NULL;
-    if (!h) return 0;
-    for (i = 0, w = h->start; i < h->MaxCount && w[0] != 0xffff && k < rows; i++, w += 2) {
-        if (w[0] & 1) continue;   /* a WAIT or SKIP, not a move */
-        r = w[0] & 0x1fe;
-        if (!in) in = r == pth + 2;
-        else if (r == pth) ln[k].slot[0] = w + 1;
-        else if (r == pth + 2) ln[k].slot[1] = w + 1;
-        else if (r == creg) ln[k++].slot[2] = w + 1;
-    }
-    if (k < rows) return 0;
-    hw = h->start;
-    return 1;
-}
-
-static void poke(WORD i, WORD j, UWORD v)
-{
-    if (hw) *ln[i].slot[j] = v;
-    ln[i].ins[j]->DESTDATA = (WORD)v;
-}
-
 void wbRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WORD r0, WORD R, UWORD fg,
            WORD (*wait)(WORD), void (*land)(void))
 {
@@ -137,7 +104,7 @@ void wbRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WO
         Move(&rp, x, (pos[i] >> 8) * ys + rp.TxBaseline);
         Text(&rp, (STRPTR)&ch, 1);
     }
-    if (!ovStart(vp, scr->RastPort.BitMap, top, top + H - 1)) { FreeRaster(pl, sw, H); land(); return; }
+    if (!ovStartRows(vp, scr->RastPort.BitMap, top, top + H - 1, OV_SOFT)) { FreeRaster(pl, sw, H); land(); return; }
     n = 1 << ovDepth;
     pth = (UWORD)(0xe0 + 4 * ovDepth); creg = (UWORD)(0x180 + 2 * n);
     /* a copy row: the fetch starts ovOffx bytes into it and reads at most the screen width plus a scroll word */
@@ -147,7 +114,7 @@ void wbRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WO
         csz = (LONG)S * rowsC;
         if (AvailMem(MEMF_CHIP) >= csz * nc + 65536) cp = AllocMem(csz * nc, MEMF_CHIP | MEMF_CLEAR);
     }
-    if (!cp || !(ln = AllocMem((LONG)H * sizeof(*ln), MEMF_PUBLIC))
+    if (!cp || !ovSlots(H, 3)
         || !(u = AllocMem(sizeof(*u), MEMF_PUBLIC | MEMF_CLEAR))) goto out;
     for (c = 0; c < nc; c++) {   /* copy c: the page shifted c * step - WB_MAXS pixels, cut at the text columns */
         WORD w = x1 - x0 + 1;
@@ -164,19 +131,16 @@ void wbRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WO
     for (i = 0; i < H; i++) {   /* every line starts on the blank row 0 of copy 0 */
         ULONG p = (ULONG)cp + ovOffx;
         if (i) ovWait(u, ovTop + i);
-        ovMove(u, pth, (UWORD)(p >> 16)); ln[i].ins[0] = u->CopList->CopPtr - 1;
-        ovMove(u, (UWORD)(pth + 2), (UWORD)p); ln[i].ins[1] = u->CopList->CopPtr - 1;
-        ovMove(u, creg, wbColour(i, 0, fg)); ln[i].ins[2] = u->CopList->CopPtr - 1;
+        ovMove(u, pth, (UWORD)(p >> 16)); ovSlot(u, i, 0);
+        ovMove(u, (UWORD)(pth + 2), (UWORD)p); ovSlot(u, i, 1);
+        ovMove(u, creg, wbColour(i, 0, fg)); ovSlot(u, i, 2);
     }
     ovTail(u);
     CEND(u);
     ovInstall(u); u = NULL;
-    hw = NULL;
     fxSync();
     for (f = 1; f <= WB_FRAMES; f = fxNext(f, 1, WB_FRAMES)) {
-        struct cprlist *h = GfxBase->ActiView ? GfxBase->ActiView->LOFCprList : NULL;
         WORD vis = (f * 5) >> 1;
-        if (!h || h->start != hw || (ln[0].slot[0][-1] & 0x1fe) != pth) scan(H, pth, creg);   /* none found: the user list only */
         for (i = 0; i < H; i++) {
             ULONG p = (ULONG)cp + ovOffx;
             if (i <= vis) {
@@ -184,8 +148,9 @@ void wbRun(struct ConUnit *cu, const UBYTE *page, const UWORD *pos, WORD len, WO
                 if (c >= nc) c = nc - 1;
                 p += csz * c + (LONG)S * (WB_PAD + i + wbRow(i, f));
             }
-            poke(i, 0, (UWORD)(p >> 16)); poke(i, 1, (UWORD)p); poke(i, 2, wbColour(i, f, fg));
+            ovPoke(i, 0, (UWORD)(p >> 16)); ovPoke(i, 1, (UWORD)p); ovPoke(i, 2, wbColour(i, f, fg));
         }
+        ovShow();
         if (wait(1) || win->LeftEdge != wl || win->TopEdge != wt) break;
     }
 out:
@@ -194,7 +159,6 @@ out:
     ovStop();
     if (u) FreeMem(u, sizeof(*u));
     if (cp) FreeMem(cp, csz * nc);
-    if (ln) { FreeMem(ln, (LONG)H * sizeof(*ln)); ln = NULL; }
     FreeRaster(pl, sw, H);
 }
 #endif

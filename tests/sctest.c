@@ -64,6 +64,8 @@ int main(void)
           n++;
       }
       eq("every glyph of the text landed", n, 15);
+      for (col = row = i = 0; text[i]; i++) scMove((UBYTE)text[i], cols, ymax, &col, &row);   /* every byte, as put() */
+      eq("counted cursor col after the text", col, 1); eq("counted cursor row after the text", row, 4);
       col = 5; row = 2; scMove('\f', cols, ymax, &col, &row); eq("form feed col", col, 0); eq("form feed row", row, 0); }
     {   /* landing size: the last frame before the text is the cell, 1:1 in height, on the cell's top */
         UWORD f[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, o[32];

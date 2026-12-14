@@ -178,9 +178,9 @@ WORD clPens(UBYTE **pl, WORD depth, WORD bpr, LONG off, WORD rows, WORD b0, WORD
    so PICTURE recoloured COLOR00 and not the paper its value-0 pixels are drawn in (W217) */
 WORD clMeasure(UBYTE **pl, WORD depth, WORD bpr, LONG off, WORD rows, WORD b0, WORD b1, LONG cell, WORD *bg)
 {
-    LONG count[16];
+    LONG count[256];   /* 8 planes (W237) */
     WORD i;
-    for (i = 0; i < 16; i++) count[i] = 0;
+    for (i = 0; i < 256; i++) count[i] = 0;
     return clPens(pl, depth, bpr, off, rows, b0, b1, count, bg, cell);
 }
 

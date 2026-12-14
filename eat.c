@@ -189,7 +189,7 @@ WORD eatRun(struct ConUnit *cu, BPTR out, WORD (*wait)(WORD frames))
     }
 
     /* decrunch: "Loading", random stripes 1-4 lines high in Amiga colours, then three white frames */
-    say(out, "\014" "1.DF0:> Type readme.txt\nLoading...\n");
+    say(out, ST_CLS "1.DF0:> Type readme.txt\nLoading...\n");
     for (f = 0; f < 90; f++) {
         for (r = first; r < end;) {
             UWORD col = AMI[rand16() & 7];
@@ -203,7 +203,7 @@ WORD eatRun(struct ConUnit *cu, BPTR out, WORD (*wait)(WORD frames))
     show(0xFFF);
     if (wait(3)) goto done;
 done:
-    say(out, "\014");   /* the eat is this effect's clear */
+    say(out, ST_CLS);   /* the eat is this effect's clear */
     FreeMem(mem, size);
     eatStop();
     return 1;

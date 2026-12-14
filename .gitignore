@@ -18,6 +18,7 @@ tests/rftest
 tests/brtest
 tests/vttest
 tests/rbtest
+tests/rtgtest
 tests/eattest
 tests/wbtest
 tests/shtest

@@ -28,6 +28,10 @@ int main(void)
     /* copper h: KS 1.3 rig 31 screen (diw 0x81, LeftEdge 0, XROrigin 4, hires): text left must wait at h >= 0x40 */
     assert(beamH(0x81, (0 + 4 + 1) >> 1, LEAD13, 1) == 0x40);
     assert(beamH(0x81, (0 + 4 + 1) >> 1, LEAD, 1) == 0x3C);   /* 3.x keeps today's step */
+    /* SCANNER/PRINTER on a laced screen sat high and right (owner, 640x512x8): waits take the screen row, never the
+       halved field line; band rows y, y + 2 from an odd start land on distinct field lines once graphics halves them */
+    assert(waitRow(201, 1) == 200 && waitRow(203, 1) == 202 && (waitRow(201, 1) >> 1) + 1 == (waitRow(203, 1) >> 1));
+    assert(waitRow(201, 0) == 201);   /* non-laced unchanged */
     { int px, up; for (px = -40; px < 400; px++) for (up = 0; up < 2; up++) {   /* 3.x: same as the old inline maths */
         int x = 0x81 + px - 11, h = ((x + (up ? 3 : 0)) >> 2) << 1;
         assert(beamH(0x81, px, LEAD, up) == (h < 0 ? 0 : h > 0xe2 ? 0xe2 : h)); } }

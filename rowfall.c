@@ -174,7 +174,7 @@ WORD rfProbe(struct ConUnit *cu)
     struct BitMap *bm = win->WScreen->RastPort.BitMap;
     WORD bg, p, x0 = win->LeftEdge + win->BorderLeft, x1 = win->LeftEdge + win->Width - win->BorderRight - 1;
     WORD T = win->TopEdge + win->BorderTop, H = win->Height - win->BorderTop - win->BorderBottom;
-    if (bm->Depth > 4 || H <= 0 || T < 0 || x0 < 0 || (x1 >> 3) >= bm->BytesPerRow || (x1 >> 3) <= ((x0 + 7) >> 3)) return pen;
+    if (bm->Depth > 8 || H <= 0 || T < 0 || x0 < 0 || (x1 >> 3) >= bm->BytesPerRow || (x1 >> 3) <= ((x0 + 7) >> 3)) return pen;
     p = clMeasure(bm->Planes, bm->Depth, bm->BytesPerRow, (LONG)T * bm->BytesPerRow, H, (x0 + 7) >> 3, (x1 >> 3) - 1,
                   (LONG)cu->cu_XRSize * cu->cu_YRSize, &bg);   /* the ROM console's cursor cell is skipped (clPens) */
     rfPaper = bg;
